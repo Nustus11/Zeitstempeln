@@ -360,6 +360,7 @@ async function initCloud(){
 }
 function persist(docId){
   saveLocal();
+  if(typeof watchSyncSoon === 'function') watchSyncSoon();
   if(!col) return;
   dirty[docId] = true;
   if(!writing[docId]) flush(docId);
@@ -822,7 +823,7 @@ function jumpAsk(r, i){
 function advance(ab, now, msg){
   markStepDone(ab);
   const ni = nextOpen(ab, ab.idx);
-  if(ni < 0){ const A = aFind(ab.a); clearResume(A); afterRunEnd(); buzz(); render(); doneAsk(A, 'Arbeitsablauf abgeschlossen'); return; }
+  if(ni < 0){ const A = aFind(ab.a); clearResume(A); afterRunEnd(); buzz(); render(); if(!watchQuiet) doneAsk(A, 'Arbeitsablauf abgeschlossen'); return; }
   ab.idx = ni;
   const nr = runAblaufFrom(ab, now);
   fsRun = nr.eid; buzz(); toast(msg + ab.steps[ni].t); render();
@@ -970,7 +971,7 @@ function markDone(A){
   if(!A) return;
   A.done = true; A.doneAt = Date.now(); delete A.resume; delete A.resumeAt; persist('stamm');
   buzz(); toast('✓ ' + aTitle(A) + ' fertig gemeldet');
-  const id = A.id; setTimeout(() => doneSummary(id), 400);
+  const id = A.id; if(!watchQuiet) setTimeout(() => doneSummary(id), 400);
 }
 // Zusammenfassung beim Fertigmelden: alle Zeiten des Auftrags
 function doneSummary(id){
@@ -1498,6 +1499,8 @@ function renderEinst(){
     <div class="sect"><h2><span>Darstellung</span></h2>
       <div class="seg glass" style="margin-bottom:0">${[['auto','Automatisch'],['light','Hell'],['dark','Dunkel']].map(([k,l]) => `<button data-theme-set="${k}" class="${getTheme()===k?'on':''}">${l}</button>`).join('')}</div>
       <div class="foot">„Automatisch“ folgt der Einstellung deines iPhones.</div></div>
+    <div class="sect"><h2><span>Apple Watch</span></h2><div class="group glass">
+      <button class="cell" id="watchcfg"><span class="icon" style="background:var(--indigo)">⌚︎</span><span class="cl two"><span>Watch-Steuerung</span><small>${esc(watchInfo())}</small></span><span class="chev">›</span></button></div></div>
     <div class="sect"><h2><span>Speicher</span></h2><div class="group glass">
       <div class="cell"><span class="cl">Status</span><span class="cv" id="sync">${esc(syncStatus)}</span></div>
       <div class="cell"><span class="cl">Letzte Sicherung</span><span class="cv">${(() => { let t = 0; try{ t = +localStorage.getItem('zs-lastbackup') || 0; }catch(e){} return t ? new Date(t).toLocaleDateString('de-DE') : '<span style="color:var(--orange)">noch keine</span>'; })()}</span></div>
@@ -1512,6 +1515,7 @@ function renderEinst(){
     if(ok){ try{ localStorage.setItem('zs-lastbackup', String(Date.now())); }catch(e){} render(); }
   };
   document.getElementById('bkimp').onclick = importBackup;
+  document.getElementById('watchcfg').onclick = watchSheet;
   document.getElementById('vlexp').onclick = () => {
     const st = state.stamm;
     const data = { typ:'zeitstempel-vorlagen', days:{}, stamm:{ taet: clone(st.taet), masch: clone(st.masch), ablaeufe: clone(st.ablaeufe), auftraege: [] } };
@@ -1890,6 +1894,106 @@ function importBackup(){
       persist('stamm'); linkAuftraege(); closeSheet(1); toast('Import erfolgreich');
     }catch(e){ toast('Ungültige Sicherung'); }
   }
+}
+
+/* ---------- Apple Watch: Steuerung über den Cloudflare-Briefkasten ---------- */
+let watchQuiet = false, watchBusy = false, watchTimer = null, watchSig = '', watchLast = 0, watchErr = '';
+function watchCfg(){ try{ return JSON.parse(localStorage.getItem('zs-watch')) || {}; }catch(e){ return {}; } }
+function watchOn(){ const c = watchCfg(); return STANDALONE && !!(c.url && c.key && c.on !== false); }
+function watchInfo(){
+  if(!STANDALONE) return 'Nur in der Version von GitHub';
+  const c = watchCfg(); if(!c.url || !c.key) return 'Nicht eingerichtet';
+  if(c.on === false) return 'Ausgeschaltet';
+  if(watchErr) return '⚠︎ ' + watchErr;
+  return watchLast ? 'Verbunden · zuletzt ' + new Date(watchLast).toLocaleTimeString('de-DE', { hour:'2-digit', minute:'2-digit' }) : 'Eingerichtet';
+}
+async function watchCall(path, body){
+  const c = watchCfg(), url = c.url.replace(/\/+$/, '') + path;
+  const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 12000);
+  try{
+    const res = await fetch(url, { method: body ? 'POST' : 'GET', headers: { 'X-Key': c.key, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, signal: ctl.signal, cache: 'no-store' });
+    const d = await res.json().catch(() => ({}));
+    if(!res.ok) throw new Error(d.error || ('Fehler ' + res.status));
+    return d;
+  } finally { clearTimeout(to); }
+}
+const runAid = r => { const e = runEntry(r); if(!e) return ''; const A = aFind(e.a); return A ? A.id : aKey(e.a); };
+function watchStatus(now){
+  return { at: now, runs: runs().map(r => {
+    const e = runEntry(r), ab = r.ab;
+    return { aid: runAid(r), name: aTitle(e.a), nr: aLive(e.a).nr || '', t: e.t, m: e.m || '', step: ab ? (ab.idx+1) + '/' + ab.steps.length : '', ab: !!ab,
+      s: e.s, w: e.fxp ? 0 : entryDur(e, now).work, paused: !!isPaused(e), vb: !!e.vb, canVb: !!(e.m && !isFixM(e.m) && !e.fxp), fxp: !!e.fxp, mt: e.mt || 0, eid: r.eid };
+  }) };
+}
+// Unterschrift ohne laufende Zeit: nur bei echten Änderungen neu senden
+const watchSigOf = st => JSON.stringify(st.runs.map(r => [r.aid, r.eid, r.t, r.m, r.step, r.paused, r.vb, r.fxp]));
+function watchApplied(){ try{ return JSON.parse(localStorage.getItem('zs-watch-done')) || []; }catch(e){ return []; } }
+function applyWatchCmd(c){
+  const r = runs().find(x => runAid(x) === c.aid); if(!r) return false;
+  const e = runEntry(r), realNow = Date.now, at = Math.min(+c.at || realNow(), realNow());
+  Date.now = () => at; watchQuiet = true;
+  try{
+    if(c.c === 'pause'){ if(!isPaused(e)) togglePause(r); }
+    else if(c.c === 'resume'){ if(isPaused(e)) togglePause(r); }
+    else if(c.c === 'vbon'){ if(!e.vb && e.m && !isFixM(e.m)) toggleVb(r); }
+    else if(c.c === 'vboff'){ if(e.vb) toggleVb(r); }
+    else if(c.c === 'next'){ if(e.fxp){ if(+e.mt > 0) confirmFixed(r, e.mt); } else if(r.ab) nextStep(r); }
+    else if(c.c === 'done') doneRun(r, false);
+    else if(c.c === 'open') doneRun(r, true);
+    else if(c.c === 'del') discardRun(r);
+    else return false;
+    return true;
+  } finally { Date.now = realNow; watchQuiet = false; }
+}
+async function watchSync(force){
+  if(!watchOn() || watchBusy || (document.hidden && !force)) return;
+  watchBusy = true;
+  try{
+    let d = await watchCall('/sync', {});
+    const done = watchApplied(); let ack = 0, n = 0;
+    for(const c of (d.cmds || [])){
+      ack = Math.max(ack, c.id);
+      if(done.includes(c.id)) continue;
+      if(applyWatchCmd(c)) n++;
+      done.push(c.id);
+    }
+    try{ localStorage.setItem('zs-watch-done', JSON.stringify(done.slice(-300))); }catch(e){}
+    const now = Date.now(), st = watchStatus(now), sig = watchSigOf(st);
+    if(ack || sig !== watchSig || now - watchLast > 10 * 60000){ await watchCall('/sync', { ack, status: st }); watchSig = sig; }
+    watchLast = Date.now(); watchErr = '';
+    if(n){ toast('⌚︎ ' + n + (n > 1 ? ' Befehle' : ' Befehl') + ' von der Watch übernommen'); if(!sheetOpen()) render(); }
+  }catch(e){ watchErr = (e && e.name === 'AbortError') ? 'Keine Antwort' : (e && e.message && !/fetch/i.test(e.message) ? e.message : 'Nicht erreichbar'); }
+  finally { watchBusy = false; }
+}
+function watchSyncSoon(){ if(!watchOn() || watchQuiet) return; clearTimeout(watchTimer); watchTimer = setTimeout(() => watchSync(), 1500); }
+function watchSheet(){
+  if(!STANDALONE){ const b = openSheet(1, { title:'Apple Watch', left:'Fertig' }); b.innerHTML = `<div class="group"><div class="empty">Die Watch-Steuerung funktioniert nur in der Version der App, die du über GitHub geöffnet hast. Die Version in claude.ai darf keine Verbindung zu anderen Servern aufbauen.</div></div>`; return; }
+  const c = watchCfg();
+  const body = openSheet(1, { title:'Apple Watch' });
+  body.innerHTML = `<div class="sect"><div class="group">
+      <label class="cell"><span>Adresse</span><input id="w-url" value="${esc(c.url||'')}" placeholder="https://….workers.dev" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="url" style="flex:1"></label>
+      <label class="cell"><span>Schlüssel</span><input id="w-key" value="${esc(c.key||'')}" placeholder="dein KEY" autocapitalize="off" autocorrect="off" spellcheck="false" style="flex:1"></label>
+      <label class="cell"><span class="cl">Aktiv</span><input type="checkbox" class="sw" id="w-on" ${c.on === false ? '' : 'checked'}></label>
+    </div><div class="foot">Adresse und Schlüssel deines Cloudflare-Workers. Solange die App offen ist, holt sie alle paar Sekunden die Befehle von der Watch ab – sonst beim nächsten Öffnen, mit der Uhrzeit, zu der du auf der Watch getippt hast.</div></div>
+    <div class="group" style="margin-bottom:10px"><div class="cell"><span class="cl">Status</span><span class="cv" id="w-st">${esc(watchInfo())}</span></div></div>
+    <button class="cta blue" id="w-save">Sichern &amp; testen</button>`;
+  body.querySelector('#w-save').onclick = async () => {
+    const url = body.querySelector('#w-url').value.trim(), key = body.querySelector('#w-key').value.trim(), on = body.querySelector('#w-on').checked;
+    if(url && !/^https:\/\//i.test(url) && !/^http:\/\/(localhost|127\.)/i.test(url)) return toast('Adresse muss mit https:// beginnen');
+    try{ localStorage.setItem('zs-watch', JSON.stringify({ url, key, on })); }catch(e){}
+    watchSig = ''; const stEl = body.querySelector('#w-st');
+    if(!url || !key || !on){ stEl.textContent = watchInfo(); toast('Gespeichert'); return; }
+    stEl.textContent = 'Teste …';
+    await watchSync(true);
+    stEl.textContent = watchInfo();
+    toast(watchErr ? 'Verbindung fehlgeschlagen' : '⌚︎ Verbunden');
+  };
+}
+if(STANDALONE){
+  setInterval(() => watchSync(), 8000);
+  document.addEventListener('visibilitychange', () => { if(!document.hidden) watchSync(); });
+  window.addEventListener('pageshow', () => watchSync());
+  setTimeout(() => watchSync(), 800);
 }
 
 /* ---------- Start ---------- */

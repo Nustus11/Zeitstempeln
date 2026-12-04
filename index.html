@@ -204,6 +204,9 @@ body.vbmode{--b1:#7B55B0;--b2:#4A1580;--b3:#8A3FD0;--bg:#2C0050}
 .stp{width:34px;height:34px;border-radius:50%;border:0;background:var(--fill);color:var(--text);font:inherit;font-size:20px;line-height:1;flex:none;cursor:pointer}
 .stp:active{transform:scale(.92)}
 .buin{width:54px;text-align:center;font:inherit;font-size:20px;font-weight:600;background:none;border:0;color:var(--text);outline:none;font-variant-numeric:tabular-nums;flex:none}
+.bumenge{font-size:13px;color:var(--sec);display:flex;align-items:center;gap:4px;margin-top:2px}
+.bun{width:62px;font:inherit;font-size:14px;font-weight:600;color:var(--text);background:var(--fill);border:1.5px solid var(--sep);border-radius:8px;padding:2px 6px;text-align:center;outline:none}
+.bun.miss{border-color:var(--red)}
 .bucheck{width:24px;height:24px;border-radius:50%;border:2px solid var(--ter);display:grid;place-items:center;font-size:14px;font-weight:700;flex:none;color:#fff}
 .bucheck.on{background:var(--blue);border-color:var(--blue)}
 .foldhead{display:flex;align-items:center;gap:10px;width:100%;background:none;border:0;color:var(--text);font:inherit;font-size:20px;font-weight:700;padding:4px 6px 10px;text-align:left}
@@ -414,8 +417,10 @@ const aRef = A => ({ id: A.id, nr: A.nr, produkt: A.produkt });
 // Bündel: eine Buchung für mehrere Aufträge, Zeit im Verhältnis e.bu = [{ a, w }] aufgeteilt
 function shares(e){
   if(!e || !e.bu || e.bu.length < 2) return [{ a: e && e.a, f: 1 }];
-  const sum = e.bu.reduce((t, x) => t + Math.max(0, +x.w || 0), 0);
-  return e.bu.map(x => ({ a: x.a, f: sum ? Math.max(0, +x.w || 0) / sum : 1 / e.bu.length }));
+  // Verhältnis pro Stück × Menge des Auftrags
+  const val = x => Math.max(0, +x.w || 0) * (x.n != null ? Math.max(0, +x.n || 0) : 1);
+  const sum = e.bu.reduce((t, x) => t + val(x), 0);
+  return e.bu.map(x => ({ a: x.a, f: sum ? val(x) / sum : 1 / e.bu.length }));
 }
 const pct = f => Math.round(f * 100) + ' %';
 function eTitle(e){ return e && e.bu && e.bu.length > 1 ? 'Bündel: ' + e.bu.map(x => aTitle(x.a)).join(' + ') : aTitle(e && e.a); }
@@ -1069,33 +1074,47 @@ function askBu(bu, title, okLabel){
   return new Promise(res => {
     const lvl = sheetOpen() ? 2 : 1; let finished = false;
     const finish = v => { if(finished) return; finished = true; closeSheet(lvl, true); res(v); };
-    const rows = clone(bu).map(x => ({ a: x.a, w: x.w == null ? 1 : x.w }));
+    const rows = clone(bu).map(x => { const L = aLive(x.a); return { a: x.a, w: x.w == null ? 1 : x.w, n: x.n != null ? x.n : (+L.anz || '') }; });
+    const missing = x => +x.w > 0 && !(+x.n > 0);
     const body = openSheet(lvl, { title:'Verhältnis', onLeft: () => finish(undefined) });
     const COL = ['var(--tq)','var(--yl)','var(--pu-l, #a78bfa)','var(--orange)','var(--green)','var(--blue)'];
+    const calc = () => shares({ bu: rows.map(x => ({ a: x.a, w: x.w, n: +x.n || 0 })) });
+    const live = () => {
+      const sh2 = calc();
+      body.querySelectorAll('.burow').forEach((el, j) => { const m = missing(rows[j]); el.querySelector('.bupct').textContent = rows.some(missing) ? '–' : pct(sh2[j].f); el.querySelector('.bun').classList.toggle('miss', m); });
+      body.querySelector('.bubar').innerHTML = rows.some(missing) ? '' : sh2.map((x, j) => x.f ? `<span style="flex:${x.f};background:${COL[j % COL.length]}"></span>` : '').join('');
+    };
     const draw = (focus) => {
-      const sh = shares({ bu: rows });
+      const sh = calc();
       body.innerHTML = `${title ? `<div class="subttl" style="text-align:center;margin-top:-8px">für <b>${esc(title)}</b></div>` : ''}
-        <div class="bubar">${sh.map((x, i) => x.f ? `<span style="flex:${x.f};background:${COL[i % COL.length]}"></span>` : '').join('')}</div>
+        <div class="bubar">${rows.some(missing) ? '' : sh.map((x, i) => x.f ? `<span style="flex:${x.f};background:${COL[i % COL.length]}"></span>` : '').join('')}</div>
         <div class="sect"><div class="group">${rows.map((x, i) => `<div class="cell burow">
           <span class="budot" style="background:${COL[i % COL.length]}"></span>
-          <span class="cl two" style="min-width:0"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(aTitle(x.a))}</span><small class="tnum">${pct(sh[i].f)}</small></span>
+          <span class="cl two" style="min-width:0"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(aTitle(x.a))}</span>
+            <span class="bumenge">× <input class="bun ${missing(x) ? 'miss' : ''}" data-i="${i}" type="number" min="1" inputmode="numeric" placeholder="Menge" value="${x.n}"> Stk · <b class="tnum bupct">${rows.some(missing) ? '–' : pct(sh[i].f)}</b></span></span>
           <button class="stp" data-i="${i}" data-d="-1" aria-label="weniger">−</button>
           <input class="buin" data-i="${i}" type="number" min="0" step="any" inputmode="decimal" value="${x.w}">
           <button class="stp" data-i="${i}" data-d="1" aria-label="mehr">＋</button></div>`).join('')}</div>
-          <div class="foot">Gib ein, wie viel jeder Auftrag ausmacht – z. B. Anzahl Stecker oder Teile. Die Prozente rechnet die App aus. 0 = bei diesem Schritt nicht dabei.</div></div>
+          <div class="foot">Mit − ＋ gibst du das Verhältnis <b>pro Stück</b> ein, z. B. Stecker pro Kabel. Die App rechnet es mit der Menge des Auftrags hoch. 0 = bei diesem Schritt nicht dabei.</div></div>
         <div style="display:flex;gap:10px;margin-bottom:12px"><button class="cell glass" id="bu-eq" style="flex:1;justify-content:center;border-radius:14px">Alle gleich</button></div>
         <button class="cta blue" id="bu-ok">${esc(okLabel || 'Starten')}</button>`;
-      body.querySelectorAll('.stp').forEach(b => b.onclick = () => { const i = +b.dataset.i; rows[i].w = Math.max(0, Math.round((+rows[i].w || 0) + +b.dataset.d)); draw(); });
+      body.querySelectorAll('.stp').forEach(b => b.onclick = () => { const i = +b.dataset.i; rows[i].w = Math.max(0, Math.round((+rows[i].w || 0) + +b.dataset.d)); body.querySelector(`.buin[data-i="${i}"]`).value = rows[i].w; live(); });
       body.querySelectorAll('.buin').forEach(inp => {
-        inp.oninput = () => { rows[+inp.dataset.i].w = Math.max(0, +String(inp.value).replace(',', '.') || 0); const sh2 = shares({ bu: rows });
-          body.querySelectorAll('.burow small').forEach((el, j) => { el.textContent = pct(sh2[j].f); });
-          body.querySelector('.bubar').innerHTML = sh2.map((x, j) => x.f ? `<span style="flex:${x.f};background:${COL[j % COL.length]}"></span>` : '').join(''); };
+        inp.oninput = () => { rows[+inp.dataset.i].w = Math.max(0, +String(inp.value).replace(',', '.') || 0); live(); };
+        inp.onfocus = () => inp.select();
+      });
+      body.querySelectorAll('.bun').forEach(inp => {
+        inp.oninput = () => { const v = Math.round(+inp.value || 0); rows[+inp.dataset.i].n = v > 0 ? v : ''; live(); };
         inp.onfocus = () => inp.select();
       });
       body.querySelector('#bu-eq').onclick = () => { rows.forEach(x => { x.w = 1; }); draw(); };
       body.querySelector('#bu-ok').onclick = () => {
         if(!rows.some(x => +x.w > 0)) return toast('Mindestens ein Auftrag braucht mehr als 0');
-        finish(rows.map(x => ({ a: x.a, w: +x.w || 0 })));
+        const miss = rows.find(missing);
+        if(miss){ toast('Bitte Menge für „' + aTitle(miss.a) + '“ eingeben'); const el = body.querySelector('.bun.miss'); if(el) el.focus(); return; }
+        // Menge am Auftrag merken
+        let ch = false; rows.forEach(x => { const A = aFind(x.a); if(A && +x.n > 0 && +A.anz !== +x.n){ A.anz = +x.n; ch = true; } }); if(ch) persist('stamm');
+        finish(rows.map(x => ({ a: x.a, w: +x.w || 0, n: +x.n || 0 })));
       };
     };
     draw();
